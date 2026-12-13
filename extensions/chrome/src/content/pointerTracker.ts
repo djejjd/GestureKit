@@ -33,6 +33,8 @@ type PointerTrackerState = {
     click: boolean;
     origin: PointerSnapshot | null;
     returnDeadline: number;
+    originLink: HTMLAnchorElement | null;
+    originHref: string | undefined;
     pressedLink: HTMLAnchorElement | null;
     gestureSessionId: string;
     timeout: ReturnType<typeof setTimeout>;
@@ -167,7 +169,8 @@ lifecycle.on(
     if (!isolation) return;
     isolation.down = true;
     const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
-    if (!isolation.pressedLink && link && atOrigin(event, isolation.origin) &&
+    if (!isolation.pressedLink && link && link === isolation.originLink && link.href === isolation.originHref &&
+        atOrigin(event, isolation.origin) &&
         performance.now() < isolation.returnDeadline && isPlainPrimaryClick(event)) {
       isolation.pressedLink = link;
     } else {
@@ -191,8 +194,16 @@ lifecycle.on(
   { passive: true }
 );
 
-lifecycle.on("pointerup", () => {
-  if (state.closeClickIsolation) state.closeClickIsolation.up = true;
+lifecycle.on("pointercancel", () => {
+  clearCloseClickIsolation("close_click_dismissed", "pointer_cancelled");
+}, { capture: true, passive: true });
+lifecycle.on("pointerup", (event: PointerEvent) => {
+  const isolation = state.closeClickIsolation;
+  if (!isolation) return;
+  isolation.up = true;
+  if (isolation.pressedLink && !atOrigin(event, isolation.origin)) {
+    clearCloseClickIsolation("close_click_dismissed", "released_outside");
+  }
 }, { capture: true, passive: true });
 lifecycle.on(
   "click",
@@ -208,7 +219,7 @@ lifecycle.on(
     const isolation = state.closeClickIsolation;
     if (isolation) {
       const activeClick = isolation.pressedLink && (performance.now() >= isolation.returnDeadline ||
-        !atOrigin(event, isolation.origin) || !event.composedPath().includes(isolation.pressedLink));
+        isolation.pressedLink.href !== isolation.originHref || !atOrigin(event, isolation.origin) || !event.composedPath().includes(isolation.pressedLink));
       if (activeClick || event.detail <= 0 || !isPlainPrimaryClick(event)) {
         clearCloseClickIsolation("close_click_dismissed", "ineligible_click");
       } else {
@@ -413,15 +424,12 @@ function resetTransientClickState() {
   if (state.protectedLinkClick) {
     clearTimeout(state.protectedLinkClick.timeout);
   }
-  if (state.closeClickIsolation) {
-    clearTimeout(state.closeClickIsolation.timeout);
-  }
+  clearCloseClickIsolation("close_click_dismissed", "state_reset");
   state.pendingConsumedClick = null;
   state.lastLinkClick = null;
   state.protectedLinkClick = null;
   state.consumedProtectedClick = null;
   state.expiredProtectedClick = null;
-  state.closeClickIsolation = null;
 }
 
 function armCloseClickIsolation(gestureSessionId: string, leaseMs: number, returningToOpener: boolean): boolean {
@@ -433,10 +441,13 @@ function armCloseClickIsolation(gestureSessionId: string, leaseMs: number, retur
   }
   // 返回原标签时由关闭保护接管，避免打开时登记的旧点击再吞掉下一次主动操作。
   if (returningToOpener) state.pendingConsumedClick = null;
+  // 切页前只取一次原链接，页面重排或链接变化后放行新的主动点击。
+  const origin = returningToOpener ? state.lastPointer : null;
+  const originLink = origin ? document.elementFromPoint?.(origin.x, origin.y)?.closest<HTMLAnchorElement>("a[href]") ?? null : null;
   const startedAt = performance.now();
   state.closeClickIsolation = {
     startedAt, down: false, up: false, click: false,
-    origin: returningToOpener ? state.lastPointer : null,
+    origin, originLink, originHref: originLink?.href,
     returnDeadline: startedAt + Math.min(leaseMs, RETURN_CLICK_WINDOW_MS),
     pressedLink: null,
     gestureSessionId,
