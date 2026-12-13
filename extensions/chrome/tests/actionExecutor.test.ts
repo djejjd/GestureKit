@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { executeGestureAction, executeStandardAction } from "../src/background/actionExecutor";
 import type { ChromeApi } from "../src/background/chromeApi";
 
-type MockTab = { id: number; index: number; active?: boolean; windowId: number; pinned?: boolean; mutedInfo?: { muted: boolean }; url?: string };
+type MockTab = { id: number; openerTabId?: number; index: number; active?: boolean; windowId: number; pinned?: boolean; mutedInfo?: { muted: boolean }; url?: string };
 
 function makeChromeApi(tabs: MockTab[]): ChromeApi {
   return {
@@ -155,6 +155,19 @@ describe("executeGestureAction", () => {
 
     expect(result.status).toBe("success");
     expect(api.tabs.remove).toHaveBeenCalledWith(20);
+  });
+
+  it.each([10, 12])("uses the browser opener %i only when returning to that tab", async openerTabId => {
+    const api = makeChromeApi([
+      { id: 10, index: 0, windowId: 7, url: "https://source.example/" },
+      { id: 11, index: 1, windowId: 7, active: true, openerTabId }
+    ]);
+    await executeStandardAction(api, "browser.tab.close_current", undefined, undefined,
+      { closeClickIsolation: { gestureSessionId: "native-close" } });
+    expect(api.tabs.sendMessage).toHaveBeenCalledWith(10, {
+      type: "gesturekit.closeClickArm", gestureSessionId: "native-close", leaseMs: 1200,
+      ...(openerTabId === 10 ? { returningToOpener: true } : {})
+    }, { frameId: 0 });
   });
 
   it("arms the replacement document before switching and closing the active tab", async () => {
@@ -328,13 +341,16 @@ describe("executeGestureAction", () => {
     });
     const openedTab = await api.tabs.create.mock.results[0].value;
     const tabs = [
-      { id: 10, index: 0, windowId: 7 },
+      { id: 10, index: 0, windowId: 7, url: "https://source.example/" },
       { id: openedTab.id!, index: 1, active: true, windowId: 7 },
       { id: 11, index: 2, windowId: 7 }
     ];
     const closeApi = makeChromeApi(tabs);
 
-    const result = await executeGestureAction(closeApi, { action: "close_tab" });
+    const result = await executeGestureAction(closeApi, { action: "close_tab", gestureSessionId: "close" });
+    expect(closeApi.tabs.sendMessage).toHaveBeenCalledWith(10, expect.objectContaining({
+      type: "gesturekit.closeClickArm", returningToOpener: true, gestureSessionId: "close"
+    }), { frameId: 0 });
 
     expect(result.status).toBe("success");
     expect(closeApi.tabs.update).toHaveBeenCalledWith(10, { active: true });

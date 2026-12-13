@@ -192,7 +192,10 @@ async function closeActiveTab(
     Boolean(isolationSessionID) &&
     shouldArmCloseClickIsolation(target);
   if (requiresIsolation && target?.id !== undefined && closeClickIsolation) {
-    const armed = await armCloseClickIsolation(api, target.id, closeClickIsolation);
+    // 网页自己打开的新标签只在 Chrome 中有来源记录。仅校验已选定的返回页，不改变关页顺序。
+    const openerId = openerTabByOpenedTab.get(activeTab.id) ?? activeTab.openerTabId;
+    const returningToOpener = openerId === target.id;
+    const armed = await armCloseClickIsolation(api, target.id, closeClickIsolation, returningToOpener);
     if (!armed) {
       await disarmCloseClickIsolation(api, target.id, closeClickIsolation.gestureSessionId);
       return { action: "close_tab", status: "page_unavailable" };
@@ -240,12 +243,14 @@ function isKnownRestrictedHttpPage(url: URL): boolean {
 async function armCloseClickIsolation(
   api: ChromeApi,
   tabID: number,
-  options: NonNullable<StandardActionOptions["closeClickIsolation"]>
+  options: NonNullable<StandardActionOptions["closeClickIsolation"]>,
+  returningToOpener: boolean
 ): Promise<boolean> {
   try {
     const response = await api.tabs.sendMessage(tabID, {
       type: "gesturekit.closeClickArm",
       gestureSessionId: options.gestureSessionId,
+      ...(returningToOpener ? { returningToOpener } : {}),
       leaseMs: options.leaseMs ?? DEFAULT_CLOSE_CLICK_ISOLATION_MS
     }, { frameId: 0 }) as { status?: string } | undefined;
     return response?.status === "close_click_armed";

@@ -36,6 +36,7 @@ describe("minimal popup", () => {
     expect(document.querySelector("#openControlCenter")).toBeInstanceOf(HTMLButtonElement);
     expect(document.querySelector("#mode")).toBeNull();
     expect(document.querySelector("#diagnosticsList")).toBeNull();
+    expect(document.querySelector("#returnTraceToggle, #returnTraceDownload")).toBeNull();
   });
 
   it("exposes one practice entry after a bundle-only update of an existing popup", async () => {

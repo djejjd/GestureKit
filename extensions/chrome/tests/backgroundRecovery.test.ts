@@ -109,3 +109,19 @@ describe("background Native connection recovery", () => {
     expect(runtime.connectNative).toHaveBeenCalledTimes(2);
   });
 });
+
+it('回页只写终态摘要，连续操作仅保留近期十条', async () => {
+  const { runtime, saved } = browser();
+  await import('../src/background/background');
+  for (let n = 0; n < 14; n++) {
+    const emit = (stage: string, detail: string) => runtime.onMessage.emit({
+      type: 'gesturekit.guardTrace', gestureSessionId: `close-${n}`, stage, detail
+    }, {}, vi.fn());
+    emit('close_click_armed', 'opener');
+    emit('close_click_blocked', 'stationary_return_click down=1 up=1 click=1 elapsed_ms=23');
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  expect(saved.gesturekitDiagnostics).toHaveLength(10);
+  expect(saved.gesturekitDiagnostics[0].message).toContain('session=close-4 ');
+  expect(saved.gesturekitDiagnostics.at(-1).message).toContain('down=1 up=1 click=1 elapsed_ms=23');
+});

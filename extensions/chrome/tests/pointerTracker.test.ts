@@ -484,6 +484,54 @@ describe("pointerTracker", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
+  it.each([1, 2, 3])("measures %i px of drift from the original link without accumulating moves", async dx => {
+    const page = await import("../src/content/pointerTracker");
+    page.setLinkClickProtectionEnabled(false);
+    const link = document.getElementById("target")!;
+    const point = { clientX: 10, clientY: 20, bubbles: true, cancelable: true, detail: 1 };
+    link.dispatchEvent(new PointerEvent("pointermove", point));
+    page.handlePageMessage({ type: "gesturekit.closeClickArm", gestureSessionId: "close",
+      returningToOpener: true }, () => {});
+    for (let n = 0; n < dx; n++) {
+      point.clientX++;
+      link.dispatchEvent(new PointerEvent("pointermove", point));
+    }
+    link.dispatchEvent(new PointerEvent("pointerdown", point));
+    link.dispatchEvent(new PointerEvent("pointerup", point));
+    expect(link.dispatchEvent(new MouseEvent("click", point))).toBe(dx > 2);
+    expect(link.dispatchEvent(new MouseEvent("click", point))).toBe(true);
+  });
+
+  it.each(["residual", "quick return", "moved", "later", "held", "unrelated", "new gesture"])(
+    "handles a full pointer sequence after close: %s", async scenario => {
+      vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+      const page = await import("../src/content/pointerTracker");
+      page.setLinkClickProtectionEnabled(false);
+      const anchor = document.getElementById("target")!;
+      const point = { clientX: 10, clientY: 20, bubbles: true, cancelable: true, detail: 1 };
+      anchor.dispatchEvent(new PointerEvent("pointermove", point));
+      if (scenario !== "unrelated" && scenario !== "residual") {
+        expect(page.resolveLinkAtLastPointer(Date.now(), { consumeNextClick: true }).status).toBe("success");
+      }
+      page.handlePageMessage({ type: "gesturekit.closeClickArm", gestureSessionId: "close",
+        returningToOpener: scenario !== "unrelated", leaseMs: 1200 }, () => {});
+      if (scenario === "moved") {
+        anchor.dispatchEvent(new PointerEvent("pointermove", { ...point, clientX: 18 }));
+        anchor.dispatchEvent(new PointerEvent("pointermove", point));
+      }
+      if (scenario === "later") vi.advanceTimersByTime(150);
+      if (scenario === "new gesture") page.handlePageMessage({ type: "gesturekit.linkGuardArm",
+        gestureSessionId: "next", features: ["observe_drag"], leaseMs: 800 }, () => {});
+      anchor.dispatchEvent(new PointerEvent("pointerdown", point));
+      if (scenario === "held") vi.advanceTimersByTime(150);
+      anchor.dispatchEvent(new PointerEvent("pointerup", point));
+      const click = () => anchor.dispatchEvent(new MouseEvent("click", point));
+      expect(click()).toBe(scenario !== "residual" && scenario !== "quick return");
+      expect(click()).toBe(true);
+      vi.useRealTimers();
+    }
+  );
+
   it("dismisses replacement-document isolation before a new active pointerdown and click", async () => {
     vi.useFakeTimers();
     let runtimeListener: ((message: Record<string, unknown>, sender: unknown, sendResponse: (response: unknown) => void) => boolean) | null = null;
@@ -697,4 +745,56 @@ describe("pointerTracker", () => {
     expect(scrollTo).toHaveBeenCalledWith({ top: expect.any(Number), behavior: "smooth" });
     expect(response).toEqual({ status: "success" });
   });
+});
+
+it('回页仅在保护终态附带事件标志，不发送点击明细或链接', async () => {
+  vi.resetModules();
+  const sendMessage = vi.fn(async (_message: any) => undefined);
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  try {
+    document.body.innerHTML = '<a href="https://private.example/">secret</a>';
+    const link = document.querySelector('a')!;
+    document.elementFromPoint = () => link;
+    const page = await import('../src/content/pointerTracker');
+    const point = { bubbles: true, cancelable: true, detail: 1, clientX: 391, clientY: 682 };
+    link.dispatchEvent(new PointerEvent('pointermove', point));
+    page.handlePageMessage({ type: 'gesturekit.closeClickArm', gestureSessionId: 'close', returningToOpener: true, leaseMs: 1200 }, () => {});
+    link.dispatchEvent(new PointerEvent('pointerdown', point));
+    link.dispatchEvent(new PointerEvent('pointerup', point));
+    expect(link.dispatchEvent(new MouseEvent('click', point))).toBe(false);
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    expect(sendMessage.mock.calls[1][0].detail).toMatch(/^stationary_return_click down=1 up=1 click=1 elapsed_ms=\d+$/);
+    expect(JSON.stringify(sendMessage.mock.calls)).not.toMatch(/private|secret|clientX|clientY/);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each(['reset', 'dispose', 'practice', 'cancel', 'outside', 'replacement', 'href'])('回页保护中断后释放一次并放行下次点击 %s', async reason => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  const sendMessage = vi.fn(async (_message: any) => undefined);
+  vi.stubGlobal('chrome', { runtime: { sendMessage } });
+  try {
+    document.body.innerHTML = '<a href="#original">original</a>';
+    let link = document.querySelector('a')!;
+    document.elementFromPoint = () => link;
+    const page = await import('../src/content/pointerTracker');
+    const point = { bubbles: true, cancelable: true, detail: 1, clientX: 10, clientY: 20 };
+    link.dispatchEvent(new PointerEvent('pointermove', point));
+    page.handlePageMessage({ type: 'gesturekit.closeClickArm', gestureSessionId: 'close', returningToOpener: true }, () => {});
+    if (reason === 'reset') page.setLinkClickProtectionEnabled(false);
+    if (reason === 'dispose') { vi.resetModules(); await import('../src/content/pointerTracker'); }
+    if (reason === 'practice') page.endPracticeGesture();
+    if (reason === 'replacement') {
+      link.replaceWith(link.cloneNode(true));
+      link = document.querySelector('a')!;
+    }
+    if (reason === 'href') link.href = '#new';
+    if (['cancel','outside','replacement','href'].includes(reason)) link.dispatchEvent(new PointerEvent('pointerdown', point));
+    if (reason === 'cancel') link.dispatchEvent(new PointerEvent('pointercancel', point));
+    if (reason === 'outside') link.dispatchEvent(new PointerEvent('pointerup', { ...point, clientX: 40 }));
+    expect(sendMessage.mock.calls.map(([m]) => m.stage)).toEqual(['close_click_armed','close_click_dismissed']);
+    expect(link.dispatchEvent(new MouseEvent('click', point))).toBe(true);
+    vi.advanceTimersByTime(1300);
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
 });

@@ -412,15 +412,18 @@ function recordGuardTrace(gestureSessionId: unknown, stage: unknown, detail: unk
 
   if (!isGuardTerminalStage(stage)) return;
   const failed = isGuardFailureStage(stage);
+  const isReturn = stage.startsWith("close_click_");
   const summary = traces.map((entry) => `${entry.stage}:${entry.detail}`).join(">");
   // Keep one normal-path summary; preserve the bounded pre-failure capsule only on failure.
   void appendDiagnostic(chrome.storage.local, {
-    id: `interaction-guard-summary-${gestureSessionId}-${trace.timestamp}`,
+    id: `${isReturn ? "return-summary" : "interaction-guard-summary"}-${gestureSessionId}-${trace.timestamp}`,
     timestamp: trace.timestamp,
     source: "extension",
     kind: "action",
     reason: failed ? "chrome_action_failed" : "success",
-    message: `guard_summary session=${gestureSessionId} terminal=${stage}:${detail} stages=${summary}`
+    message: isReturn
+      ? `guard_summary session=${gestureSessionId} terminal=${stage}:${detail} origin=${traces.find(t => t.stage === "close_click_armed")?.detail ?? "unknown"}`.slice(0, 320)
+      : `guard_summary session=${gestureSessionId} terminal=${stage}:${detail} stages=${summary}`
   }, GUARD_DIAGNOSTIC_LIMIT);
   if (failed && !diagnosticLoggingEnabled) {
     void persistGuardTraces(gestureSessionId, traces);

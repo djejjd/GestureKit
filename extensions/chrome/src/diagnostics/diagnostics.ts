@@ -14,6 +14,8 @@ import type { SettingsSyncStatus } from "../background/settingsSync";
 
 export const DIAGNOSTICS_STORAGE_KEY = "gesturekitDiagnostics";
 export const DEFAULT_DIAGNOSTIC_LIMIT = 50;
+const RETURN_SUMMARY_LIMIT = 10;
+const RETURN_SUMMARY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type DiagnosticsStorage = {
   get(key: string): Promise<Record<string, unknown>>;
@@ -55,7 +57,12 @@ export async function appendDiagnostic(
 ): Promise<GestureDiagnosticEntry[]> {
   const result = await storage.get(DIAGNOSTICS_STORAGE_KEY);
   const existing = normalizeDiagnostics(result[DIAGNOSTICS_STORAGE_KEY], limit);
-  const next = [...existing, entry].slice(-limit);
+  // 回页摘要与其他诊断共用总额度，只淘汰超额或过期的回页记录。
+  const cutoff = Date.now() - RETURN_SUMMARY_TTL_MS;
+  let remaining = RETURN_SUMMARY_LIMIT;
+  const next = [...existing, entry].reverse().filter(item =>
+    !item.id.startsWith("return-summary-") || (item.timestamp >= cutoff && remaining-- > 0)
+  ).reverse().slice(-limit);
   await storage.set({ [DIAGNOSTICS_STORAGE_KEY]: next });
   return next;
 }
