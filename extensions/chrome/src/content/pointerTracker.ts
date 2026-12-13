@@ -14,6 +14,10 @@ const CONSUME_CLICK_WINDOW_MS = 2000;
 const LINK_CLICK_PROTECTION_WINDOW_MS = 1200;
 const LEGACY_CLICK_PROTECTION_WINDOW_MS = 750;
 const CLOSE_CLICK_ISOLATION_WINDOW_MS = 1200;
+// 完整按下序列只在切回原标签的短窗口内仲裁，不能套用孤立 click 的长租期。
+const RETURN_CLICK_WINDOW_MS = 120;
+// 相对关闭前的固定位置计算，避免连续微移被累计放行。
+const RETURN_CLICK_RADIUS_PX = 2;
 
 type PointerTrackerState = {
   lastPointer: PointerSnapshot | null;
@@ -23,6 +27,13 @@ type PointerTrackerState = {
   consumedProtectedClick: { url: string; gestureSessionId: string } | null;
   expiredProtectedClick: { url: string; timestamp: number } | null;
   closeClickIsolation: {
+    startedAt: number;
+    down: boolean;
+    up: boolean;
+    click: boolean;
+    origin: PointerSnapshot | null;
+    returnDeadline: number;
+    pressedLink: HTMLAnchorElement | null;
     gestureSessionId: string;
     timeout: ReturnType<typeof setTimeout>;
   } | null;
@@ -145,10 +156,21 @@ type ResolveOptions = {
   consumeNextClick?: boolean;
 };
 
+function atOrigin(event: MouseEvent, origin: PointerSnapshot | null): boolean {
+  return !!origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) <= RETURN_CLICK_RADIUS_PX;
+}
+
 lifecycle.on(
   "pointerdown",
-  () => {
-    if (state.closeClickIsolation) {
+  (event: PointerEvent) => {
+    const isolation = state.closeClickIsolation;
+    if (!isolation) return;
+    isolation.down = true;
+    const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+    if (!isolation.pressedLink && link && atOrigin(event, isolation.origin) &&
+        performance.now() < isolation.returnDeadline && isPlainPrimaryClick(event)) {
+      isolation.pressedLink = link;
+    } else {
       clearCloseClickIsolation("close_click_dismissed", "new_pointerdown");
     }
   },
@@ -158,6 +180,8 @@ lifecycle.on(
 lifecycle.on(
   "pointermove",
   (event) => {
+    const origin = state.closeClickIsolation?.origin;
+    if (origin && !atOrigin(event, origin)) clearCloseClickIsolation("close_click_dismissed", "pointer_moved");
     state.lastPointer = {
       x: event.clientX,
       y: event.clientY,
@@ -167,9 +191,13 @@ lifecycle.on(
   { passive: true }
 );
 
+lifecycle.on("pointerup", () => {
+  if (state.closeClickIsolation) state.closeClickIsolation.up = true;
+}, { capture: true, passive: true });
 lifecycle.on(
   "click",
   (event) => {
+    if (state.closeClickIsolation) state.closeClickIsolation.click = true;
     const discarded = interactionGuard.discarded(performance.now());
     if (discarded && event.cancelable && event.button === 0) {
       event.preventDefault();
@@ -177,13 +205,16 @@ lifecycle.on(
       traceGuard(discarded.gestureSessionId, "click_blocked", "classified_swipe_discard");
       return;
     }
-    if (state.closeClickIsolation) {
-      if (event.detail <= 0 || !isPlainPrimaryClick(event)) {
+    const isolation = state.closeClickIsolation;
+    if (isolation) {
+      const activeClick = isolation.pressedLink && (performance.now() >= isolation.returnDeadline ||
+        !atOrigin(event, isolation.origin) || !event.composedPath().includes(isolation.pressedLink));
+      if (activeClick || event.detail <= 0 || !isPlainPrimaryClick(event)) {
         clearCloseClickIsolation("close_click_dismissed", "ineligible_click");
       } else {
         event.preventDefault();
         event.stopImmediatePropagation();
-        clearCloseClickIsolation("close_click_blocked", "delayed_system_click");
+        clearCloseClickIsolation("close_click_blocked", isolation.pressedLink ? "stationary_return_click" : "delayed_system_click");
         return;
       }
     }
@@ -393,14 +424,21 @@ function resetTransientClickState() {
   state.closeClickIsolation = null;
 }
 
-function armCloseClickIsolation(gestureSessionId: string, leaseMs: number): boolean {
+function armCloseClickIsolation(gestureSessionId: string, leaseMs: number, returningToOpener: boolean): boolean {
   if (!gestureSessionId || !Number.isFinite(leaseMs) || leaseMs <= 0) {
     return false;
   }
   if (state.closeClickIsolation) {
     clearCloseClickIsolation("close_click_dismissed", "rearmed");
   }
+  // 返回原标签时由关闭保护接管，避免打开时登记的旧点击再吞掉下一次主动操作。
+  if (returningToOpener) state.pendingConsumedClick = null;
+  const startedAt = performance.now();
   state.closeClickIsolation = {
+    startedAt, down: false, up: false, click: false,
+    origin: returningToOpener ? state.lastPointer : null,
+    returnDeadline: startedAt + Math.min(leaseMs, RETURN_CLICK_WINDOW_MS),
+    pressedLink: null,
     gestureSessionId,
     timeout: setTimeout(() => {
       if (!lifecycle.valid()) return;
@@ -409,7 +447,7 @@ function armCloseClickIsolation(gestureSessionId: string, leaseMs: number): bool
       }
     }, Math.min(CLOSE_CLICK_ISOLATION_WINDOW_MS, leaseMs))
   };
-  traceGuard(gestureSessionId, "close_click_armed", "replacement_document");
+  traceGuard(gestureSessionId, "close_click_armed", returningToOpener ? "opener" : "replacement_document");
   return true;
 }
 
@@ -420,7 +458,10 @@ function clearCloseClickIsolation(stage: string, detail: string): boolean {
   }
   clearTimeout(isolation.timeout);
   state.closeClickIsolation = null;
-  traceGuard(isolation.gestureSessionId, stage, detail);
+  // 只附加固定标志和耗时，复用已有终态消息，不逐次上报 DOM 事件。
+  const elapsed = Math.round(performance.now() - isolation.startedAt);
+  const flags = `down=${+isolation.down} up=${+isolation.up} click=${+isolation.click}`;
+  traceGuard(isolation.gestureSessionId, stage, `${detail} ${flags} elapsed_ms=${elapsed}`);
   return true;
 }
 
@@ -508,6 +549,9 @@ export function handlePageMessage(message: any, sendResponse: (response: any) =>
         leaseMs: Math.min((message.features ?? ["link_click"]).includes("link_click") ? 1200 : 800, Math.max(0, message.leaseMs)),
         features: message.features ?? ["link_click"]
       };
+      if (state.closeClickIsolation && command.gestureSessionId !== state.closeClickIsolation.gestureSessionId) {
+        clearCloseClickIsolation("close_click_dismissed", "new_gesture");
+      }
       interactionGuard.arm(command, performance.now());
       expiredSelectionID = null;
       clearDragObservation();
@@ -567,7 +611,8 @@ export function handlePageMessage(message: any, sendResponse: (response: any) =>
         : CLOSE_CLICK_ISOLATION_WINDOW_MS;
       const armed = armCloseClickIsolation(
         typeof message.gestureSessionId === "string" ? message.gestureSessionId : "",
-        requestedLeaseMs
+        requestedLeaseMs,
+        message.returningToOpener === true
       );
       sendResponse({
         status: armed ? "close_click_armed" : "close_click_unavailable",
